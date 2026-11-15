@@ -2926,10 +2926,13 @@
                     }
 
                     // 3. Si se emitió un Documento Electrónico SIFEN, ofrecer ver el KuDE con QR
-                    if (data.sifen && data.sifen.cdc) {
+                    if (data.sifen && data.sifen.status === 'error') {
+                        Swal.fire('Ingreso guardado, pero NO se emitió en SIFEN', data.sifen.message || data.sifen.mensajeRespuesta || 'No se pudo emitir el Documento Electrónico.', 'warning');
+                    } else if (data.sifen && data.sifen.cdc) {
+                        const esSim = String(data.sifen.estadoSifen || '').toUpperCase() === 'SIMULADO';
                         Swal.fire({
-                            icon: 'success',
-                            title: '¡Documento Electrónico Emitido!',
+                            icon: esSim ? 'warning' : 'success',
+                            title: esSim ? 'Simulación generada (sin validez fiscal)' : '¡Documento Electrónico Emitido!',
                             html: `<b>CDC (44 dígitos):</b><br><code style="font-size:0.85rem;color:#15803d;font-weight:700;">${data.sifen.cdcFormateado || data.sifen.cdc}</code><br><br><b>Estado SIFEN:</b> ${data.sifen.estadoSifen || 'EMITIDO'}<br><span style="font-size:0.82rem;color:#475569;">${data.sifen.mensajeRespuesta || ''}</span>`,
                             showCancelButton: true,
                             confirmButtonColor: '#16a34a',
@@ -2982,9 +2985,10 @@
             .then(data => {
                 if (data.status === 'success' && data.cdc) {
                     cargarIngresos();
+                    const esSim = String(data.estadoSifen || '').toUpperCase() === 'SIMULADO';
                     Swal.fire({
-                        icon: 'success',
-                        title: '¡Factura Electrónica Generada!',
+                        icon: esSim ? 'warning' : 'success',
+                        title: esSim ? 'Simulación generada (sin validez fiscal)' : '¡Factura Electrónica Generada!',
                         html: `<b>CDC (44 dígitos):</b><br><code style="font-size:0.85rem;color:#15803d;font-weight:700;">${data.cdcFormateado || data.cdc}</code><br><br><b>Estado SIFEN:</b> ${data.estadoSifen || 'EMITIDO'}<br><span style="font-size:0.82rem;color:#475569;">${data.mensajeRespuesta || ''}</span>`,
                         showCancelButton: true,
                         confirmButtonColor: '#16a34a',

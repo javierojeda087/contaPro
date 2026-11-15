@@ -290,7 +290,7 @@ function fmtGs(float $n): string {
     <div class="toolbar-no-print">
         <div style="font-weight: 800; font-size: 0.95rem;">
             KuDE SIFEN v150 — <?= htmlspecialchars($nroFactura) ?>
-            <span style="margin-left: 8px; background: #16a34a; padding: 3px 9px; border-radius: 99px; font-size: 0.75rem;">
+            <span style="margin-left: 8px; background: <?= strtoupper($estadoSifen) === 'APROBADO' ? '#16a34a' : '#d97706' ?>; padding: 3px 9px; border-radius: 99px; font-size: 0.75rem;">
                 <?= htmlspecialchars($estadoSifen) ?>
             </span>
         </div>
@@ -308,6 +308,11 @@ function fmtGs(float $n): string {
     </div>
 
     <div class="kude-sheet">
+        <?php if (strtoupper($estadoSifen) === 'SIMULADO'): ?>
+        <div style="border: 3px solid #dc2626; color: #dc2626; background: #fef2f2; text-align: center; font-weight: 800; padding: 8px; margin-bottom: 10px; font-size: 1rem;">
+            SIMULACIÓN — DOCUMENTO NO ENVIADO A SIFEN, SIN VALIDEZ FISCAL
+        </div>
+        <?php endif; ?>
         <!-- Encabezado Emisor y Timbrado -->
         <div class="header-grid">
             <div class="emisor-box">

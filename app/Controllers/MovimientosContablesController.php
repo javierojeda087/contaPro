@@ -309,6 +309,19 @@ class MovimientosContablesController {
             return ['status' => 'error', 'message' => 'Comprobante de ingreso no encontrado.'];
         }
 
+        // No reemitir: si ya tiene CDC, volver a emitir generaría otro CDC para el mismo número.
+        // Solo se permite reintentar si no tiene CDC, quedó simulado (TEST) o SIFEN lo rechazó.
+        $estadoPrevio = strtoupper(trim((string)($ing['sifen_estado'] ?? '')));
+        if (!empty($ing['cdc']) && !in_array($estadoPrevio, [SifenClientService::ESTADO_SIMULADO, 'RECHAZADO'], true)) {
+            return [
+                'status'  => 'error',
+                'message' => 'El comprobante ya tiene un Documento Electrónico (CDC ' . $ing['cdc'] . ', estado ' . ($estadoPrevio ?: 'sin estado') . '). No se vuelve a emitir.',
+            ];
+        }
+        if (($ing['anulada'] ?? 'N') === 'S' || ($ing['inutilizado'] ?? 'N') === 'S') {
+            return ['status' => 'error', 'message' => 'El comprobante está anulado o inutilizado; no se puede emitir.'];
+        }
+
         $empCfg = self::getEmpresaSifenConfig($idProp, $codEmpresa);
         $timbRow = null;
         if (!empty($ing['nro_timbrado'])) {
@@ -318,16 +331,57 @@ class MovimientosContablesController {
             );
         }
 
+        // Validar datos obligatorios: no se completan valores de ejemplo (RUC, timbrado, cliente...)
+        $faltan = [];
+        if (!$empCfg) $faltan[] = 'configuración de la empresa emisora';
+        if (trim((string)($empCfg['ruc_empresa'] ?? '')) === '') $faltan[] = 'RUC de la empresa emisora';
+        if (trim((string)($empCfg['descripcion'] ?? '')) === '') $faltan[] = 'razón social de la empresa emisora';
+        if (trim((string)($ing['nro_timbrado'] ?? '')) === '') $faltan[] = 'timbrado del comprobante';
+        elseif (!$timbRow) $faltan[] = 'timbrado ' . $ing['nro_timbrado'] . ' registrado en Timbrados';
+        elseif (empty($timbRow['fec_inicio'])) $faltan[] = 'fecha de inicio del timbrado';
+        if (!preg_match('/^\d{1,3}-\d{1,3}-\d{1,7}$/', trim((string)($ing['nro_factura'] ?? '')))) $faltan[] = 'número de comprobante con formato 001-001-0000001';
+        if (trim((string)($ing['ruc_cliente'] ?? '')) === '') $faltan[] = 'RUC o documento del cliente';
+        if (trim((string)($ing['nom_cliente'] ?? '')) === '') $faltan[] = 'nombre del cliente';
+        if (empty($ing['fec_ingreso'])) $faltan[] = 'fecha del comprobante';
+        if ($timbRow && !empty($timbRow['fec_vencimiento']) && !empty($ing['fec_ingreso'])
+            && substr((string)$ing['fec_ingreso'], 0, 10) > substr((string)$timbRow['fec_vencimiento'], 0, 10)) {
+            $faltan[] = 'timbrado vigente (venció el ' . substr((string)$timbRow['fec_vencimiento'], 0, 10) . ')';
+        }
+        if ($faltan) {
+            return [
+                'status'  => 'error',
+                'message' => 'No se puede emitir el Documento Electrónico. Falta: ' . implode(', ', $faltan) . '.',
+            ];
+        }
+
         $tipDocStr = strtoupper(trim((string)($ing['tip_doc'] ?? 'FACTURA')));
         $tipoDocCodigo = 1;
         if (str_contains($tipDocStr, 'AUTO')) $tipoDocCodigo = 4;
         elseif (str_contains($tipDocStr, 'CRÉD') || str_contains($tipDocStr, 'CRED')) $tipoDocCodigo = 5;
         elseif (str_contains($tipDocStr, 'DÉB') || str_contains($tipDocStr, 'DEB')) $tipoDocCodigo = 6;
 
-        $nroFacParts = explode('-', (string)($ing['nro_factura'] ?? '001-001-0000001'));
-        $est = $nroFacParts[0] ?? ($timbRow['cod_establecimiento'] ?? '001');
-        $pun = $nroFacParts[1] ?? ($timbRow['cod_punto_expedicion'] ?? '001');
-        $num = $nroFacParts[2] ?? ($nroFacParts[0] ?? '0000001');
+        [$est, $pun, $num] = explode('-', trim((string)$ing['nro_factura']));
+
+        // Notas de crédito/débito: SIFEN exige el CDC del documento que se corrige
+        $cdcAsociado = null;
+        if ($tipoDocCodigo === 5 || $tipoDocCodigo === 6) {
+            $compAsoc = trim((string)($ing['comprobante_asoc'] ?? ''));
+            if ($compAsoc !== '') {
+                $cdcAsociado = Database::queryForValue(
+                    "SELECT cdc FROM co_ingresos
+                     WHERE id_propietario = ? AND cod_empresa = ? AND nro_factura = ?
+                       AND (? = '' OR nro_timbrado = ?) AND cdc IS NOT NULL AND cdc <> ''
+                     ORDER BY id_ingreso DESC LIMIT 1",
+                    [$idProp, $codEmpresa, $compAsoc, (string)($ing['timbrado_asoc'] ?? ''), (string)($ing['timbrado_asoc'] ?? '')]
+                );
+            }
+            if (empty($cdcAsociado)) {
+                return [
+                    'status'  => 'error',
+                    'message' => 'La nota de crédito/débito debe indicar un comprobante asociado que ya tenga CDC (factura electrónica emitida).',
+                ];
+            }
+        }
 
         $monCode = (string)($ing['cod_moneda'] ?? '1');
         $monIso = ($monCode === '2') ? 'USD' : (($monCode === '3') ? 'BRL' : 'PYG');
@@ -338,26 +392,27 @@ class MovimientosContablesController {
             'certificadoPassword'           => $empCfg['sifen_certificado_pass'] ?? null,
             'idCsc'                         => $empCfg['sifen_id_csc'] ?? '0001',
             'csc'                           => $empCfg['sifen_csc'] ?? null,
-            'rucEmisor'                     => $empCfg['ruc_empresa'] ?? '80000000-0',
-            'razonSocialEmisor'             => $empCfg['descripcion'] ?? 'CONTRIBUYENTE EMISOR',
-            'nombreFantasia'                => $empCfg['descripcion'] ?? 'CONTRIBUYENTE EMISOR',
-            'actividadEconomicaDescripcion' => $empCfg['actividad'] ?? 'ACTIVIDADES CONTABLES Y COMERCIALES',
-            'direccionEmisor'               => $empCfg['direccion'] ?? 'ASUNCION',
-            'descripcionCiudadEmisor'       => $empCfg['localidad'] ?? 'ASUNCION',
-            'descripcionDepartamentoEmisor' => $empCfg['departamento'] ?? 'CAPITAL',
-            'timbrado'                      => $ing['nro_timbrado'] ?? ($timbRow['nro_timbrado'] ?? '12345678'),
-            'fechaInicioTimbrado'           => !empty($timbRow['fec_inicio']) ? substr((string)$timbRow['fec_inicio'], 0, 10) : '2025-01-01',
+            'rucEmisor'                     => trim((string)$empCfg['ruc_empresa']),
+            'razonSocialEmisor'             => trim((string)$empCfg['descripcion']),
+            'nombreFantasia'                => trim((string)$empCfg['descripcion']),
+            'actividadEconomicaDescripcion' => ($empCfg['actividad'] ?? '') !== '' ? $empCfg['actividad'] : null,
+            'direccionEmisor'               => ($empCfg['direccion'] ?? '') !== '' ? $empCfg['direccion'] : null,
+            'descripcionCiudadEmisor'       => ($empCfg['localidad'] ?? '') !== '' ? $empCfg['localidad'] : null,
+            'descripcionDepartamentoEmisor' => ($empCfg['departamento'] ?? '') !== '' ? $empCfg['departamento'] : null,
+            'timbrado'                      => trim((string)$ing['nro_timbrado']),
+            'fechaInicioTimbrado'           => substr((string)$timbRow['fec_inicio'], 0, 10),
             'establecimiento'               => $est,
             'puntoExpedicion'               => $pun,
             'numeroDocumento'               => $num,
             'serie'                         => $ing['serie'] ?? null,
             'tipoDocumento'                 => $tipoDocCodigo,
-            'fechaEmision'                  => !empty($ing['fec_ingreso']) ? substr((string)$ing['fec_ingreso'], 0, 10) . 'T' . date('H:i:s') : date('Y-m-d\TH:i:s'),
+            'cdcDocumentoAsociado'          => $cdcAsociado,
+            'fechaEmision'                  => substr((string)$ing['fec_ingreso'], 0, 10) . 'T' . date('H:i:s'),
             'condicion'                     => $ing['condicion'] ?? 'CON',
             'moneda'                        => $monIso,
             'tasaCambio'                    => (float)($ing['tasa_cambio'] ?? 1),
-            'rucCliente'                    => $ing['ruc_cliente'] ?? '44444401-7',
-            'razonSocialCliente'            => $ing['nom_cliente'] ?? 'SIN NOMBRE',
+            'rucCliente'                    => trim((string)$ing['ruc_cliente']),
+            'razonSocialCliente'            => trim((string)$ing['nom_cliente']),
             'grav10'                        => (float)($ing['grav10'] ?? 0),
             'iva10'                         => (float)($ing['iva10'] ?? 0),
             'grav5'                         => (float)($ing['grav5'] ?? 0),
@@ -439,7 +494,18 @@ class MovimientosContablesController {
             'motivo'              => $motivo,
         ], $empCfg['sifen_api_url'] ?? null);
 
-        if ($idIngreso > 0 && ($res['status'] ?? '') === 'success') {
+        // Solo se anula localmente si SIFEN aceptó el evento (o es una simulación fuera de producción)
+        if (!SifenClientService::eventoAceptado($res, $empCfg['sifen_ambiente'] ?? 'TEST')) {
+            if (($res['status'] ?? '') === 'success') {
+                $res['status'] = 'error';
+                $res['message'] = 'SIFEN no aceptó la cancelación: '
+                    . trim(($res['codigoRespuesta'] ?? '') . ' ' . ($res['mensajeRespuesta'] ?? ''))
+                    . '. El comprobante sigue vigente.';
+            }
+            View::json($res);
+            return;
+        }
+        if ($idIngreso > 0) {
             Database::update(
                 "UPDATE co_ingresos SET
                     anulada = 'S',
@@ -467,10 +533,12 @@ class MovimientosContablesController {
             echo 'Comprobante no encontrado.';
             return;
         }
+        // Descargar nunca emite: si no hay XML es porque el documento aún no fue emitido
         if (empty($row['sifen_xml'])) {
-            $gen = self::emitirSifenParaIngreso($idProp, $empresa, $id);
-            $row['sifen_xml'] = $gen['xmlFirmado'] ?? '';
-            $row['cdc']       = $gen['cdc'] ?? ($row['cdc'] ?? 'DE');
+            http_response_code(409);
+            header('Content-Type: text/plain; charset=utf-8');
+            echo 'El comprobante todavía no tiene Documento Electrónico emitido. Emítalo primero desde el registro de ingresos.';
+            return;
         }
         $cdcName = !empty($row['cdc']) ? preg_replace('/\D/', '', (string)$row['cdc']) : ('INGRESO_' . $id);
         header('Content-Type: application/xml; charset=utf-8');
@@ -494,13 +562,12 @@ class MovimientosContablesController {
             return;
         }
 
-        // Si aún no tiene CDC o QR generado, generarlo en el acto para el KuDE
+        // Imprimir nunca emite: sin CDC/QR no hay KuDE válido que mostrar
         if (empty($ing['cdc']) || empty($ing['sifen_qr_url'])) {
-            self::emitirSifenParaIngreso($idProp, $empresa, $idIngreso);
-            $ing = Database::queryForMap(
-                "SELECT * FROM co_ingresos WHERE id_propietario = ? AND cod_empresa = ? AND id_ingreso = ? LIMIT 1",
-                [$idProp, $empresa, $idIngreso]
-            );
+            http_response_code(409);
+            echo '<h3 style="font-family:sans-serif;text-align:center;margin-top:50px;">Este comprobante todavía no tiene Documento Electrónico emitido.<br>'
+                . '<small style="font-weight:normal;color:#64748b;">Emítalo primero desde el registro de ingresos y luego imprima el KuDE.</small></h3>';
+            return;
         }
 
         $empCfg = self::getEmpresaSifenConfig($idProp, $empresa);

@@ -1,10 +1,16 @@
 <?php
 namespace App\Services;
 
+/**
+ * Cliente PHP del microservicio de emisión SIFEN (sifen-api).
+ * El microservicio es un proyecto independiente: https://github.com/javierojeda087/api-sifen
+ */
 class SifenClientService {
 
     private const DEFAULT_API_URL = 'http://127.0.0.1:8085/api/v1/sifen';
-    private const DEFAULT_API_KEY = 'contapro-sifen-secret-2026';
+
+    /** Estado que devuelve sifen-api cuando no hubo envío real a SIFEN (solo TEST sin certificado). */
+    public const ESTADO_SIMULADO = 'SIMULADO';
 
     public static function getApiBaseUrl(?string $customUrl = null): string {
         if ($customUrl !== null && trim($customUrl) !== '') {
@@ -23,8 +29,43 @@ class SifenClientService {
         return self::DEFAULT_API_URL;
     }
 
-    public static function getApiKey(): string {
-        return getenv('SIFEN_API_KEY') ?: ($_ENV['SIFEN_API_KEY'] ?? self::DEFAULT_API_KEY);
+    /**
+     * Clave compartida con sifen-api. Es obligatoria y no tiene valor por defecto:
+     * se define con la variable de entorno SIFEN_API_KEY o en config/sifen.local.php (fuera de git).
+     */
+    public static function getApiKey(): ?string {
+        $key = getenv('SIFEN_API_KEY') ?: ($_ENV['SIFEN_API_KEY'] ?? '');
+        if ($key === '') {
+            $local = dirname(__DIR__, 2) . '/config/sifen.local.php';
+            if (is_file($local)) {
+                $cfg = require $local;
+                $key = is_array($cfg) ? (string)($cfg['api_key'] ?? '') : '';
+            }
+        }
+        $key = trim((string)$key);
+        return $key !== '' ? $key : null;
+    }
+
+    private static function errorConfiguracion(): array {
+        $msg = 'Falta configurar la clave del servicio SIFEN (SIFEN_API_KEY). No se envió nada a SIFEN.';
+        return [
+            'status'           => 'error',
+            'estadoSifen'      => 'ERROR',
+            'codigoRespuesta'  => 'CONFIG',
+            'message'          => $msg,
+            'mensajeRespuesta' => $msg,
+        ];
+    }
+
+    private static function errorServicio(string $detalle, string $accion): array {
+        $msg = "El servicio SIFEN no respondió ({$detalle}). {$accion}";
+        return [
+            'status'           => 'error',
+            'estadoSifen'      => 'ERROR',
+            'codigoRespuesta'  => 'SERVICIO_NO_DISPONIBLE',
+            'message'          => $msg,
+            'mensajeRespuesta' => $msg,
+        ];
     }
 
     /**
@@ -33,82 +74,92 @@ class SifenClientService {
     public static function healthCheck(?string $customApiUrl = null): array {
         $baseUrl = self::getApiBaseUrl($customApiUrl);
         $res = self::httpRequest('GET', $baseUrl . '/health', null, 4);
-        if ($res !== null && ($res['status'] ?? '') === 'UP') {
-            return [
-                'status'       => 'success',
-                'online'       => true,
-                'endpoint'     => $baseUrl,
-                'service'      => $res['service'] ?? 'ContaPro SIFEN API (Java Spring Boot)',
-                'sifenVersion' => $res['sifenVersion'] ?? '150',
-                'timestamp'    => $res['timestamp'] ?? date('c'),
-                'modo'         => 'MICROSERVICIO_JAVA_ACTIVO',
-            ];
-        }
+        $online = $res !== null && ($res['status'] ?? '') === 'UP';
         return [
             'status'       => 'success',
-            'online'       => false,
+            'online'       => $online,
+            'claveOk'      => self::getApiKey() !== null,
             'endpoint'     => $baseUrl,
-            'service'      => 'Motor SIFEN Local ContaPro (Respaldo Nativo)',
-            'sifenVersion' => '150',
-            'timestamp'    => date('c'),
-            'modo'         => 'LOCAL_FALLBACK',
-            'message'      => 'El microservicio Java no respondió en ' . $baseUrl . '; el motor nativo de respaldo está listo para generar CDC, XML v150 y QR.',
+            'service'      => $res['service'] ?? 'ContaPro SIFEN API (Java Spring Boot)',
+            'sifenVersion' => $res['sifenVersion'] ?? '150',
+            'timestamp'    => $res['timestamp'] ?? date('c'),
+            'modo'         => $online ? 'MICROSERVICIO_JAVA_ACTIVO' : 'SIN_SERVICIO',
+            'message'      => $online
+                ? 'Servicio SIFEN disponible.'
+                : 'El microservicio SIFEN no respondió en ' . $baseUrl . '. No se pueden emitir documentos electrónicos hasta que esté disponible.',
         ];
     }
 
     /**
-     * Emite un Documento Electrónico (DE v150) enviándolo al microservicio Java sifen-api.
-     * Si el microservicio no está disponible en ese instante, utiliza el generador nativo de respaldo.
+     * Emite un Documento Electrónico (DE v150) a través del microservicio Java sifen-api.
+     * Si el servicio no está disponible NO se genera nada localmente: el comprobante queda sin emitir
+     * para reintentarlo, y así nunca existen dos CDC distintos para el mismo número.
      */
     public static function emitirDocumento(array $payload, ?string $customApiUrl = null): array {
-        $baseUrl = self::getApiBaseUrl($customApiUrl);
-        $apiResp = self::httpRequest('POST', $baseUrl . '/emitir', $payload, 20);
-        if (is_array($apiResp) && !empty($apiResp['cdc'])) {
-            $apiResp['origenMotor'] = 'JAVA_SPRING_BOOT';
-            return $apiResp;
+        if (self::getApiKey() === null) {
+            return self::errorConfiguracion();
         }
-
-        // Respaldo nativo en PHP (garantiza disponibilidad 100% en cualquier hosting cPanel)
-        return self::emitirDocumentoLocalFallback($payload);
+        $baseUrl = self::getApiBaseUrl($customApiUrl);
+        $error = '';
+        $apiResp = self::httpRequest('POST', $baseUrl . '/emitir', $payload, 40, $error);
+        if (!is_array($apiResp) || !isset($apiResp['status'])) {
+            return self::errorServicio($error ?: 'sin respuesta', 'El comprobante quedó guardado sin emitir; reintente la emisión más tarde.');
+        }
+        if (($apiResp['status'] ?? '') === 'success' && empty($apiResp['cdc'])) {
+            return self::errorServicio('respuesta sin CDC', 'El comprobante quedó guardado sin emitir.');
+        }
+        $apiResp['message'] = $apiResp['message'] ?? ($apiResp['mensajeRespuesta'] ?? '');
+        $apiResp['origenMotor'] = 'JAVA_SPRING_BOOT';
+        return $apiResp;
     }
 
     /**
      * Envía un Evento de Cancelación (tipo 1) a SIFEN a través del microservicio sifen-api.
+     * Si el servicio no responde se devuelve error: nunca se informa una cancelación que no ocurrió.
      */
     public static function cancelarDocumento(array $payload, ?string $customApiUrl = null): array {
-        $baseUrl = self::getApiBaseUrl($customApiUrl);
-        $apiResp = self::httpRequest('POST', $baseUrl . '/evento/cancelar', $payload, 15);
-        if (is_array($apiResp) && isset($apiResp['status'])) {
-            return $apiResp;
-        }
-
-        return [
-            'status'           => 'success',
-            'tipoEvento'       => 'CANCELACION',
-            'cdc'              => $payload['cdc'] ?? '',
-            'codigoRespuesta'  => '0600',
-            'estadoEvento'     => 'CANCELADO_HOMOLOGACION',
-            'mensajeRespuesta' => 'Evento de Cancelación registrado correctamente.',
-        ];
+        return self::enviarEvento('/evento/cancelar', $payload, $customApiUrl, 'La cancelación no se realizó.');
     }
 
     /**
      * Envía un Evento de Inutilización de Numeración (tipo 2) a SIFEN a través del microservicio sifen-api.
      */
     public static function inutilizarNumeracion(array $payload, ?string $customApiUrl = null): array {
+        return self::enviarEvento('/evento/inutilizar', $payload, $customApiUrl, 'La inutilización no se realizó.');
+    }
+
+    private static function enviarEvento(string $ruta, array $payload, ?string $customApiUrl, string $accion): array {
+        if (self::getApiKey() === null) {
+            return self::errorConfiguracion();
+        }
         $baseUrl = self::getApiBaseUrl($customApiUrl);
-        $apiResp = self::httpRequest('POST', $baseUrl . '/evento/inutilizar', $payload, 15);
+        $error = '';
+        $apiResp = self::httpRequest('POST', $baseUrl . $ruta, $payload, 30, $error);
         if (is_array($apiResp) && isset($apiResp['status'])) {
             return $apiResp;
         }
+        return self::errorServicio($error ?: 'sin respuesta', $accion);
+    }
 
-        return [
-            'status'           => 'success',
-            'tipoEvento'       => 'INUTILIZACION',
-            'codigoRespuesta'  => '0600',
-            'estadoEvento'     => 'INUTILIZADO_HOMOLOGACION',
-            'mensajeRespuesta' => 'Evento de Inutilización de rango registrado correctamente.',
-        ];
+    /**
+     * Indica si SIFEN aceptó realmente un evento (cancelación/inutilización).
+     * Un evento simulado solo se acepta fuera de producción.
+     */
+    public static function eventoAceptado(array $res, ?string $ambiente): bool {
+        if (($res['status'] ?? '') !== 'success') {
+            return false;
+        }
+        $estado = strtoupper(trim((string)($res['estadoEvento'] ?? '')));
+        if ($estado === self::ESTADO_SIMULADO) {
+            return !self::esProduccion($ambiente);
+        }
+        $codigo = trim((string)($res['codigoRespuesta'] ?? ''));
+        return str_contains($estado, 'APROB') || $codigo === '0600';
+    }
+
+    public static function esProduccion(?string $ambiente): bool {
+        $a = strtoupper(trim((string)$ambiente));
+        return $a === 'PROD' || $a === 'PRODUCCION';
     }
 
     /**
@@ -316,149 +367,23 @@ class SifenClientService {
     }
 
     /**
-     * Motor nativo de respaldo en PHP para emitir DE v150 (calcula CDC 44 dígitos, XML v150 y QR oficial)
-     * cuando el microservicio Java no está corriendo localmente o en OCI.
+     * Llamada HTTP al microservicio. Devuelve el JSON decodificado o null; en $error deja el motivo.
+     * Se verifica el certificado TLS del servidor porque por este canal viajan el .p12 y su contraseña.
+     * Solo para desarrollo con certificado autofirmado: SIFEN_API_TLS_INSECURE=1.
      */
-    private static function emitirDocumentoLocalFallback(array $req): array {
-        $tipoDoc = (int)($req['tipoDocumento'] ?? 1);
-        $rucRaw  = trim((string)($req['rucEmisor'] ?? '80000000-0'));
-        $parts   = explode('-', $rucRaw);
-        $rucBase = preg_replace('/\D/', '', $parts[0] ?? '80000000');
-        $dvEm    = isset($parts[1]) && preg_match('/\d/', $parts[1], $mDv) ? $mDv[0] : (string)self::calcularDvModulo11($rucBase);
-
-        $est    = str_pad(preg_replace('/\D/', '', (string)($req['establecimiento'] ?? '001')), 3, '0', STR_PAD_LEFT);
-        $punExp = str_pad(preg_replace('/\D/', '', (string)($req['puntoExpedicion'] ?? '001')), 3, '0', STR_PAD_LEFT);
-        $numDoc = str_pad(preg_replace('/\D/', '', (string)($req['numeroDocumento'] ?? '1')), 7, '0', STR_PAD_LEFT);
-        $tipCont = str_starts_with($rucBase, '80') ? 2 : 1;
-        $tipEmi  = (int)($req['tipoEmision'] ?? 1) === 2 ? 2 : 1;
-
-        $fecRaw = trim((string)($req['fechaEmision'] ?? date('Y-m-d')));
-        $fecIso = strlen($fecRaw) === 10 ? ($fecRaw . 'T' . date('H:i:s')) : $fecRaw;
-        $fecYmd = str_replace('-', '', substr($fecIso, 0, 10));
-
-        try {
-            $codSegNum = random_int(1, 999999999);
-        } catch (\Throwable $e) {
-            $codSegNum = mt_rand(1, 999999999);
-        }
-        $codSeg = str_pad((string)$codSegNum, 9, '0', STR_PAD_LEFT);
-
-        $base43 = str_pad((string)$tipoDoc, 2, '0', STR_PAD_LEFT)
-            . str_pad(substr($rucBase, -8), 8, '0', STR_PAD_LEFT)
-            . substr($dvEm, 0, 1)
-            . substr($est, -3)
-            . substr($punExp, -3)
-            . substr($numDoc, -7)
-            . (string)$tipCont
-            . substr($fecYmd, 0, 8)
-            . (string)$tipEmi
-            . $codSeg;
-        $dvCdc = self::calcularDvModulo11($base43);
-        $cdc   = $base43 . $dvCdc;
-
-        $grav10  = round((float)($req['grav10'] ?? 0));
-        $grav5   = round((float)($req['grav5'] ?? 0));
-        $exentas = round((float)($req['exentas'] ?? 0));
-        $iva10   = round($grav10 / 11);
-        $iva5    = round($grav5 / 21);
-        $totIva  = $iva10 + $iva5;
-        $totGral = $grav10 + $grav5 + $exentas;
-
-        $rucCliRaw  = trim((string)($req['rucCliente'] ?? '44444401-7'));
-        $esContCli  = str_contains($rucCliRaw, '-') || str_starts_with($rucCliRaw, '80');
-        $cliParts   = explode('-', $rucCliRaw);
-        $rucCliBase = preg_replace('/\D/', '', $cliParts[0] ?? '44444401');
-        $dvCli      = isset($cliParts[1]) ? preg_replace('/\D/', '', $cliParts[1]) : (string)self::calcularDvModulo11($rucCliBase);
-        $nomCli     = htmlspecialchars(trim((string)($req['razonSocialCliente'] ?? 'SIN NOMBRE')), ENT_XML1);
-        $nomEmi     = htmlspecialchars(trim((string)($req['razonSocialEmisor'] ?? 'CONTRIBUYENTE EMISOR')), ENT_XML1);
-        $timbrado   = str_pad(preg_replace('/\D/', '', (string)($req['timbrado'] ?? '12345678')), 8, '0', STR_PAD_LEFT);
-
-        $cantItems = 0;
-        if ($grav10 > 0) $cantItems++;
-        if ($grav5 > 0) $cantItems++;
-        if ($exentas > 0) $cantItems++;
-        if ($cantItems === 0) $cantItems = 1;
-
-        $xmlUnsigned = '<?xml version="1.0" encoding="UTF-8"?>'
-            . '<rDE xmlns="http://ekuatia.set.gov.py/sifen/xsd">'
-            . '<dVerFor>150</dVerFor>'
-            . '<DE Id="' . $cdc . '">'
-            . '<dDVId>' . $dvCdc . '</dDVId>'
-            . '<dFecFirma>' . $fecIso . '</dFecFirma>'
-            . '<gOpeDE><iTipEmi>' . $tipEmi . '</iTipEmi><dCodSeg>' . $codSeg . '</dCodSeg></gOpeDE>'
-            . '<gTimb><iTiDE>' . $tipoDoc . '</iTiDE><dNumTim>' . $timbrado . '</dNumTim><dEst>' . $est . '</dEst><dPunExp>' . $punExp . '</dPunExp><dNumDoc>' . $numDoc . '</dNumDoc></gTimb>'
-            . '<gDatGralOpe><dFeEmiDE>' . $fecIso . '</dFeEmiDE>'
-            . '<gEmis><dRucEm>' . $rucBase . '</dRucEm><dDVEmi>' . $dvEm . '</dDVEmi><dNomEmi>' . $nomEmi . '</dNomEmi></gEmis>'
-            . '<gDatRec><dRucRec>' . $rucCliBase . '</dRucRec><dDVRec>' . $dvCli . '</dDVRec><dNomRec>' . $nomCli . '</dNomRec></gDatRec>'
-            . '</gDatGralOpe>'
-            . '<gTotSub><dSubExe>' . $exentas . '</dSubExe><dSub5>' . $grav5 . '</dSub5><dSub10>' . $grav10 . '</dSub10><dTotOpe>' . $totGral . '</dTotOpe><dTotGralOpe>' . $totGral . '</dTotGralOpe><dIVA5>' . $iva5 . '</dIVA5><dIVA10>' . $iva10 . '</dIVA10><dTotIVA>' . $totIva . '</dTotIVA></gTotSub>'
-            . '</DE></rDE>';
-
-        $digestB64 = base64_encode(hash('sha256', $xmlUnsigned, true));
-        $fechaHex  = bin2hex($fecIso);
-        $digValHex = bin2hex($digestB64);
-        $idCsc     = str_pad(preg_replace('/\D/', '', (string)($req['idCsc'] ?? '0001')), 4, '0', STR_PAD_LEFT);
-        $csc       = trim((string)($req['csc'] ?? 'ABCD0000000000000000000000000000'));
-        if ($csc === '') $csc = 'ABCD0000000000000000000000000000';
-
-        $isProd = strtoupper(trim((string)($req['ambiente'] ?? 'TEST'))) === 'PROD';
-        $baseQr = $isProd
-            ? 'https://ekuatia.set.gov.py/consultas/qr?'
-            : 'https://ekuatia.set.gov.py/consultas-test/qr?';
-
-        $qrParams = 'nVersion=150'
-            . '&Id=' . $cdc
-            . '&dFeEmiDE=' . $fechaHex
-            . ($esContCli ? '&dRucRec=' . $rucCliBase : '&dNumIDRec=' . $rucCliBase)
-            . '&dTotGralOpe=' . $totGral
-            . '&dTotIVA=' . $totIva
-            . '&cItems=' . $cantItems
-            . '&DigestValue=' . $digValHex
-            . '&IdCSC=' . $idCsc;
-
-        $cHashQr = hash('sha256', $qrParams . $csc);
-        $qrUrl   = $baseQr . $qrParams . '&cHashQR=' . $cHashQr;
-
-        $xmlSigned = str_replace(
-            '</rDE>',
-            '<gCamFuFD><dCarQR>' . htmlspecialchars($qrUrl, ENT_XML1) . '</dCarQR></gCamFuFD></rDE>',
-            $xmlUnsigned
-        );
-
-        return [
-            'status'           => 'success',
-            'estadoSifen'      => 'HOMOLOGACION_SIMULADO',
-            'codigoRespuesta'  => '0260',
-            'mensajeRespuesta' => 'DE v150, CDC de 44 dígitos y código QR generados con éxito.',
-            'cdc'              => $cdc,
-            'cdcFormateado'    => self::formatearCdc($cdc),
-            'qrUrl'            => $qrUrl,
-            'nroFactura'       => $est . '-' . $punExp . '-' . $numDoc,
-            'nroProtocolo'     => 'SIM-' . time(),
-            'fechaProceso'     => date('Y-m-d H:i:s'),
-            'grav10'           => $grav10,
-            'iva10'            => $iva10,
-            'grav5'            => $grav5,
-            'iva5'             => $iva5,
-            'exentas'          => $exentas,
-            'totalIva'         => $totIva,
-            'totalGeneral'     => $totGral,
-            'xmlFirmado'       => $xmlSigned,
-            'origenMotor'      => 'PHP_FALLBACK',
-        ];
-    }
-
-    private static function httpRequest(string $method, string $url, ?array $body = null, int $timeoutSec = 10): ?array {
+    private static function httpRequest(string $method, string $url, ?array $body = null, int $timeoutSec = 10, ?string &$error = null): ?array {
+        $error = '';
         $apiKey = self::getApiKey();
-        $headers = [
-            'Accept: application/json',
-            'X-API-Key: ' . $apiKey,
-        ];
+        $headers = ['Accept: application/json'];
+        if ($apiKey !== null) {
+            $headers[] = 'X-API-Key: ' . $apiKey;
+        }
         $jsonBody = null;
         if ($body !== null) {
             $jsonBody = json_encode($body, JSON_UNESCAPED_UNICODE);
             $headers[] = 'Content-Type: application/json; charset=utf-8';
         }
+        $verificarTls = (getenv('SIFEN_API_TLS_INSECURE') ?: '') !== '1';
 
         if (function_exists('curl_init')) {
             $ch = curl_init($url);
@@ -468,8 +393,8 @@ class SifenClientService {
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_CONNECTTIMEOUT => min(5, $timeoutSec),
                 CURLOPT_TIMEOUT        => $timeoutSec,
-                CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_SSL_VERIFYHOST => 0,
+                CURLOPT_SSL_VERIFYPEER => $verificarTls,
+                CURLOPT_SSL_VERIFYHOST => $verificarTls ? 2 : 0,
             ];
             if ($jsonBody !== null) {
                 $opts[CURLOPT_POSTFIELDS] = $jsonBody;
@@ -477,18 +402,26 @@ class SifenClientService {
             curl_setopt_array($ch, $opts);
             $raw = curl_exec($ch);
             $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $curlErr = curl_error($ch);
             curl_close($ch);
 
-            if (is_string($raw) && $raw !== '' && $code >= 200 && $code < 500) {
-                $decoded = json_decode($raw, true);
-                if (is_array($decoded)) {
-                    return $decoded;
-                }
+            if ($raw === false || $raw === '') {
+                $error = $curlErr !== '' ? $curlErr : 'sin respuesta';
+                return null;
             }
+            if ($code === 401) {
+                $error = 'clave SIFEN_API_KEY rechazada por el servicio';
+                return null;
+            }
+            $decoded = json_decode((string)$raw, true);
+            if ($code >= 200 && $code < 500 && is_array($decoded)) {
+                return $decoded;
+            }
+            $error = 'HTTP ' . $code;
             return null;
         }
 
-        // Fallback con file_get_contents si cURL no está activo
+        // Alternativa con file_get_contents si cURL no está activo
         $httpOpts = [
             'method'        => strtoupper($method),
             'header'        => implode("\r\n", $headers),
@@ -500,15 +433,23 @@ class SifenClientService {
         }
         $ctx = stream_context_create([
             'http' => $httpOpts,
-            'ssl'  => ['verify_peer' => false, 'verify_peer_name' => false],
+            'ssl'  => ['verify_peer' => $verificarTls, 'verify_peer_name' => $verificarTls],
         ]);
         $raw = @file_get_contents($url, false, $ctx);
-        if (is_string($raw) && $raw !== '') {
-            $decoded = json_decode($raw, true);
-            if (is_array($decoded)) {
-                return $decoded;
-            }
+        if (!is_string($raw) || $raw === '') {
+            $error = 'sin respuesta';
+            return null;
         }
+        $statusLine = $http_response_header[0] ?? '';
+        if (str_contains($statusLine, ' 401')) {
+            $error = 'clave SIFEN_API_KEY rechazada por el servicio';
+            return null;
+        }
+        $decoded = json_decode($raw, true);
+        if (is_array($decoded)) {
+            return $decoded;
+        }
+        $error = 'respuesta no válida';
         return null;
     }
 }
