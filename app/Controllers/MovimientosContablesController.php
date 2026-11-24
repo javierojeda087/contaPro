@@ -1993,22 +1993,8 @@ class MovimientosContablesController {
                 $msg = "Registro de Ingreso #{$idIngreso} actualizado con éxito.";
             }
 
-            // Si se solicita emisión electrónica SIFEN o el timbrado es Electrónico (y no tiene CDC previo)
-            $emitirSifen = !$esLiqSal && !empty($payload['emitirSifen']);
-            if (!$esLiqSal && !$emitirSifen && ($cdc === null || $cdc === '') && $nroTimbrado) {
-                $tipoTimb = (string)(Database::queryForValue(
-                    "SELECT tipo_timbrado FROM co_timbrados WHERE id_propietario = ? AND cod_empresa = ? AND nro_timbrado = ? LIMIT 1",
-                    [$idProp, $empresa, $nroTimbrado]
-                ) ?? '');
-                if (stripos($tipoTimb, 'electr') !== false) {
-                    $emitirSifen = true;
-                }
-            }
-
-            $sifenData = null;
-            if ($emitirSifen && $anulada !== 'S' && $inutilizado !== 'S') {
-                $sifenData = self::emitirSifenParaIngreso($idProp, $empresa, (int)$savedId);
-            }
+            // La emisión electrónica (SIFEN) todavía no está habilitada en ContaPro:
+            // guardar un ingreso solo registra el comprobante y su asiento, sin enviar nada a SIFEN.
 
             $asientoNum = null;
             if ($anulada !== 'S' && $inutilizado !== 'S') {
@@ -2024,7 +2010,6 @@ class MovimientosContablesController {
                 'message'   => $msg,
                 'idIngreso' => $savedId,
                 'asiento'   => $asientoNum,
-                'sifen'     => $sifenData,
             ]);
         } catch (\Throwable $e) {
             View::json(['status' => 'error', 'message' => 'Error al guardar el ingreso: ' . $e->getMessage()]);
