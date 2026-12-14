@@ -70,10 +70,7 @@ $conceptoLinea = strtoupper(trim((string)($rec['concepto'] ?? '')));
 if ($conceptoLinea === '') {
     $conceptoLinea = 'HONORARIOS';
 }
-$descLinea = strtoupper(trim((string)($rec['observacion'] ?? '')));
-if ($descLinea === '') {
-    $descLinea = "HONORARIO MES DE {$mesNombre} {$anioNum}";
-}
+$descLinea = mb_strtoupper(trim((string)($rec['observacion'] ?? '')), 'UTF-8');
 
 // Facturas relacionadas en el detalle
 $facturasList = [];
